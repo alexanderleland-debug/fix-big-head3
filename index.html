@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fix Big Head – one-photo demo</title>
+  <style>
+    :root { --bg:#0f172a; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#94a3b8;}
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);margin:0}
+    .wrap{max-width:1100px;margin:0 auto;padding:16px}
+    .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px;margin-bottom:12px}
+    .row{display:grid;grid-template-columns:1fr;gap:12px}
+    @media (min-width:900px){.row{grid-template-columns:1fr 1fr}}
+    button{background:#16a34a;color:#fff;border:none;border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer}
+    button.secondary{background:#334155}
+    label input{display:block;margin-top:8px}
+    canvas{max-width:100%;border-radius:10px;border:1px solid var(--border);background:#0b1220}
+    .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+    .small{font-size:12px;color:var(--muted)}
+    .hint{font-size:13px;color:#9ca3af}
+  </style>
+  <!-- Core libs -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.16.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/face-detection@3.0.1"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/body-segmentation@2.1.0"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4/face_detection.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1/selfie_segmentation.js"></script>
+  <!-- Fallback face model -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface@0.0.7"></script>
+  <!-- OpenCV for inpainting -->
+  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Fix Big Head – one-photo demo</h1>
+    <p class="hint">Upload a single group selfie. Tap <b>Fix Big Head</b> to auto-detect the largest face, remove it with inpainting, and re-insert a smaller copy (drag to adjust).</p>
+
+    <div class="card">
+      <div class="controls">
+        <label>Upload photo (JPG/PNG)
+          <input id="file" type="file" accept="image/*" />
+        </label>
+        <button id="btnRun">Fix Big Head</button>
+        <button id="btnExport" class="secondary">Export PNG</button>
+        <span class="small" id="status">Loading models… first run may take ~10–20s on mobile.</span>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="card">
+        <h3>Original</h3>
+        <canvas id="cInput" width="900" height="600"></canvas>
+      </div>
+      <div class="card">
+        <h3>Result (drag sticker to reposition)</h3>
+        <canvas id="cResult" width="900" height="600" style="touch-action:none"></canvas>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Mask & Debug</h3>
+      <div class="row">
+        <div>
+          <p class="small">Auto head mask (white = removed)</p>
+          <canvas id="cMask" width="900" height="600"></canvas>
+        </div>
+        <div>
+          <p class="small">Inpainted background</p>
+          <canvas id="cBg" width="900" height="600"></canvas>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+let faceModel, segModel, blazeModel;
+let useBlaze = false;
+const statusEl = document.getElementById('status');
+const cIn = document.getElementById('cInput');
+const cRes = document.getElementById('cResult');
+const cMask = document.getElementById('cMask');
+const cBg = document.getElementById('cBg');
+const W = cIn.width, H = cIn.height;
+const inCtx = cIn.getContext('2d');
+const resCtx = cRes.getContext('2d');
+const maskCtx = cMask.getContext('2d');
+const bgCtx = cBg.getContext('2d');
+let sourceImg = null, stickerImg = null;
+let sticker = { x: W*0.7, y: H*0.75, scale: 0.6 };
+
+function drawContain(ctx, img, w, h){
+  const ir = img.naturalWidth / img.naturalHeight;
+  const cr = w / h; let dw=w, dh=h;
+  if (ir > cr) { dh = w / ir; } else { dw = h * ir; }
+  const dx = (w - dw) / 2, dy = (h - dh) / 2;
+  ctx.clearRect(0,0,w,h); ctx.drawImage(img, dx, dy, dw, dh);
+}
+
+function downscaleImage(img) {
+  const maxSide = 1600;
+  const { naturalWidth: w, naturalHeight: h } = img;
+  const scale = Math.min(1, maxSide / Math.max(w, h));
+  if (scale === 1) return img;
+  const off = document.createElement('canvas');
+  off.width = Math.round(w*scale);
+  off.height = Math.round(h*scale);
+  const octx = off.getContext('2d');
+  octx.imageSmoothingEnabled = true;
+  octx.imageSmoothingQuality = 'high';
+  octx.drawImage(img, 0, 0, off.width, off.height);
+  const scaled = new Image();
+  scaled.src = off.toDataURL('image/jpeg', 0.92);
+  return scaled;
+}
+
+async function loadModels(){
+  statusEl.textContent = 'Loading models…';
+  try {
+    faceModel = await faceDetection.createDetector(
+      faceDetection.SupportedModels.MediaPipeFaceDetector,
+      { runtime: 'mediapipe',
+        solutionPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4',
+        modelType: 'short' }
+    );
+  } catch (e) {
+    useBlaze = true;
+  }
+  segModel = await bodySegmentation.createSegmenter(
+    bodySegmentation.SupportedModels.MediaPipeSelfieSegmentation,
+    { runtime: 'mediapipe',
+      solutionPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1',
+      modelType: 'landscape' }
+  );
+  if (useBlaze) { blazeModel = await blazeface.load(); }
+  statusEl.textContent = 'Models ready.';
+}
+
+function makeMaskFromLargestFace(faces, segMask){
+  maskCtx.clearRect(0,0,W,H);
+  const segCanvas = document.createElement('canvas');
+  segCanvas.width = segMask.width; segCanvas.height = segMask.height;
+  const segCtx = segCanvas.getContext('2d');
+  const d = segCtx.createImageData(segMask.width, segMask.height);
+  for (let i=0;i<segMask.data.length;i++){
+    const v = Math.round(segMask.data[i]*255);
+    d.data[i*4+0]=v; d.data[i*4+1]=v; d.data[i*4+2]=v; d.data[i*4+3]=255;
+  }
+  segCtx.putImageData(d,0,0);
+  maskCtx.drawImage(segCanvas,0,0,W,H);
+
+  if (!faces.length) return null;
+  let big = faces[0], maxArea = 0;
+  faces.forEach(f => {
+    const a = f.box.width*W * f.box.height*H;
+    if (a>maxArea){maxArea=a; big=f;}
+  });
+
+  const cx = big.box.xCenter * W;
+  const cy = big.box.yCenter * H;
+  const bw = big.box.width * W * 1.5;
+  const bh = big.box.height * H * 2.0;
+  const rx = cx - bw/2, ry = cy - bh*0.45;
+
+  maskCtx.save();
+  maskCtx.globalCompositeOperation = 'source-in';
+  maskCtx.fillStyle = 'white';
+  roundRect(maskCtx, rx, ry, bw, bh, Math.min(bw,bh)*0.14);
+  maskCtx.fill();
+  maskCtx.restore();
+
+  const blurCanvas = document.createElement('canvas'); blurCanvas.width=W; blurCanvas.height=H;
+  const bctx = blurCanvas.getContext('2d');
+  bctx.filter = 'blur(4px)';
+  bctx.drawImage(cMask,0,0);
+  maskCtx.clearRect(0,0,W,H);
+  maskCtx.drawImage(blurCanvas,0,0);
+
+  return big;
+}
+
+function roundRect(ctx, x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.lineTo(x+w-r, y); ctx.quadraticCurveTo(x+w, y, x+w, y+r);
+  ctx.lineTo(x+w, y+h-r); ctx.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  ctx.lineTo(x+r, y+h); ctx.quadraticCurveTo(x, y+h, x, y+h-r);
+  ctx.lineTo(x, y+r); ctx.quadraticCurveTo(x, y, x+r, y);
+  ctx.closePath();
+}
+
+function getAverageFaceWidth(faces, skipFace){
+  const arr = faces.filter(f => f!==skipFace).map(f => f.box.width*W);
+  if (!arr.length) return 180;
+  return arr.reduce((a,b)=>a+b,0)/arr.length * 0.9;
+}
+
+async function runPipeline(){
+  if (!sourceImg) { alert('Upload a photo first.'); return; }
+  statusEl.textContent = 'Detecting faces… (keep the tab foregrounded)';
+  drawContain(inCtx, sourceImg, W, H);
+
+  let faces = [];
+  try {
+    if (!useBlaze) {
+      faces = await faceModel.estimateFaces(cIn);
+    } else {
+      const preds = await blazeModel.estimateFaces(cIn, false);
+      faces = preds.map(p => {
+        const [x1,y1] = p.topLeft; const [x2,y2] = p.bottomRight;
+        return { box: { xCenter: ((x1+x2)/2) / W, yCenter: ((y1+y2)/2) / H, width: (x2-x1)/W, height: (y2-y1)/H } };
+      });
+    }
+  } catch(err) {
+    statusEl.textContent = 'Face detection failed. Try refresh or smaller photo.';
+    console.error(err); return;
+  }
+  if (!faces.length){ statusEl.textContent='No faces found.'; return; }
+
+  statusEl.textContent = `Found ${faces.length} face(s)… segmenting person…`;
+  const seg = await segModel.segmentPeople(cIn, { multiSegmentation: false });
+  const segMask = seg[0].mask;
+
+  const largestFace = makeMaskFromLargestFace(faces, segMask);
+  if (!largestFace){ statusEl.textContent='Could not build mask.'; return; }
+
+  const aData = inCtx.getImageData(0,0,W,H);
+  const mData = maskCtx.getImageData(0,0,W,H);
+  const sCanvas = document.createElement('canvas'); sCanvas.width=W; sCanvas.height=H; const sCtx=sCanvas.getContext('2d');
+  const sData = sCtx.createImageData(W,H);
+  for (let i=0;i<aData.data.length;i+=4){
+    sData.data[i]=aData.data[i]; sData.data[i+1]=aData.data[i+1]; sData.data[i+2]=aData.data[i+2]; sData.data[i+3]=mData.data[i];
+  }
+  sCtx.putImageData(sData,0,0);
+  stickerImg = new Image(); stickerImg.src = sCanvas.toDataURL('image/png');
+
+  statusEl.textContent = 'Filling background (inpaint)…';
+  await waitForCv();
+  const src = cv.imread(cIn);
+  const mask = cv.imread(cMask);
+  const maskGray = new cv.Mat();
+  cv.cvtColor(mask, maskGray, cv.COLOR_RGBA2GRAY);
+  const dst = new cv.Mat();
+  cv.inpaint(src, maskGray, dst, 3, cv.INPAINT_TELEA);
+  cv.imshow(cBg, dst);
+
+  resCtx.clearRect(0,0,W,H);
+  resCtx.drawImage(cBg,0,0);
+
+  const targetW = getAverageFaceWidth(faces, largestFace);
+  const myW = largestFace.box.width*W;
+  sticker.scale = Math.max(0.35, Math.min(1.0, targetW / (myW || 1)));
+  drawSticker();
+
+  src.delete(); mask.delete(); maskGray.delete(); dst.delete();
+  statusEl.textContent = 'Done. Drag to adjust your smaller self; Export when ready.';
+}
+
+function drawSticker(){
+  if (!stickerImg) return;
+  resCtx.drawImage(cBg,0,0);
+  const w = W * sticker.scale * 0.6; const h = w;
+  resCtx.save(); resCtx.filter = 'drop-shadow(0px 2px 6px rgba(0,0,0,0.35))';
+  resCtx.drawImage(stickerImg, sticker.x - w/2, sticker.y - h/2, w, h);
+  resCtx.restore();
+}
+
+(function enableDrag(){
+  function getXY(e, el){ const r=el.getBoundingClientRect(); const t=e.touches?e.touches[0]:e; return {x:t.clientX-r.left,y:t.clientY-r.top}; }
+  let dragging=false;
+  cRes.addEventListener('pointerdown', e=>{ dragging=true; cRes.setPointerCapture(e.pointerId); });
+  cRes.addEventListener('pointermove', e=>{ if(!dragging) return; const p=getXY(e,cRes); sticker.x=p.x; sticker.y=p.y; drawSticker(); });
+  cRes.addEventListener('pointerup', ()=>{ dragging=false; });
+})();
+
+function exportPNG(){
+  const a = document.createElement('a');
+  a.download = 'fix-big-head.png';
+  a.href = cRes.toDataURL('image/png');
+  a.click();
+}
+
+async function waitForCv(){
+  return new Promise(res => {
+    const check = () => { if (window.cv && cv.Mat) res(); else setTimeout(check, 100); };
+    check();
+  });
+}
+
+file.onchange = (e)=>{
+  const f = e.target.files[0]; if(!f) return;
+  const img = new Image(); img.onload = ()=>{
+    const scaled = downscaleImage(img);
+    if (scaled !== img) {
+      scaled.onload = ()=>{ sourceImg = scaled; drawContain(inCtx, sourceImg, W, H); resCtx.clearRect(0,0,W,H); maskCtx.clearRect(0,0,W,H); bgCtx.clearRect(0,0,W,H); statusEl.textContent='Photo loaded.'; };
+    } else {
+      sourceImg = img; drawContain(inCtx, sourceImg, W, H); resCtx.clearRect(0,0,W,H); maskCtx.clearRect(0,0,W,H); bgCtx.clearRect(0,0,W,H); statusEl.textContent='Photo loaded.';
+    }
+  };
+  img.src = URL.createObjectURL(f);
+};
+btnRun.onclick = ()=> runPipeline();
+btnExport.onclick = ()=> exportPNG();
+loadModels();
+document.addEventListener('visibilitychange', ()=> { if (document.hidden) statusEl.textContent = 'Paused (tab in background)…'; else if (sourceImg) statusEl.textContent = 'Ready. Tap Fix Big Head.'; });
+</script>
+</body>
+</html>
